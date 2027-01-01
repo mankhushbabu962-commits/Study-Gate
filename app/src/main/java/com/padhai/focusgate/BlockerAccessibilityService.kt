@@ -74,6 +74,7 @@ class BlockerAccessibilityService : AccessibilityService() {
     private var lastDismissToHomeMs = 0L
     private var suppressAutoDismissUntilMs = 0L
     private var lastLockShownMs = 0L
+    private var lastLockWasTamper = false
     private var lastLaunchableRefreshMs = 0L
     private var lastPermCheckMs = 0L
     private var cachedPermsOk = false
@@ -87,6 +88,17 @@ class BlockerAccessibilityService : AccessibilityService() {
 
     private var appLockOverlay: InstantAppLockOverlay? = null
     private var reelOverlay: ReelBlockOverlayManager? = null
+    private var watchdogRunning = false
+    private val watchdogRunnable = object : Runnable {
+        override fun run() {
+            if (!watchdogRunning) return
+            try {
+                enforceForegroundBlock()
+            } catch (_: Exception) {
+            }
+            mainHandler.postDelayed(this, 900L)
+        }
+    }
     private var lastMotivationTimeMs = 0L
     private var lastAngryBubbleMs = 0L
     private var screenReceiverRegistered = false
@@ -110,7 +122,7 @@ class BlockerAccessibilityService : AccessibilityService() {
                     lastUnlockTimeMs = System.currentTimeMillis()
                     lastPermCheckMs = 0L
                     if (Prefs.isSetupCompleted(this@BlockerAccessibilityService) &&
-                        areAllPermissionsGrantedCached(force = true) &&
+                        PermissionHelper.hasOverlayPermission(this@BlockerAccessibilityService) &&
                         FocusPetManager.isFloatingBuddyEnabled(this@BlockerAccessibilityService)
                     ) {
                         FloatingPetOverlayManager.showPersistentPet(
@@ -136,6 +148,8 @@ class BlockerAccessibilityService : AccessibilityService() {
         "com.deepseek.chat",                        // DeepSeek
         "com.android.chrome",                       // Chrome
         "com.instagram.android",                    // Instagram
+        "com.instagram.lite",
+        "com.facebook.aura",                        // Muse from Meta (AI agent)
         "com.facebook.katana",                      // Facebook
         "com.facebook.lite",
         "com.snapchat.android",
@@ -235,6 +249,7 @@ class BlockerAccessibilityService : AccessibilityService() {
             }
         )
         reelOverlay = ReelBlockOverlayManager(this)
+        startWatchdog()
         refreshDynamicSafePackages()
         refreshLaunchableAppsCache(force = true)
         registerScreenUnlockReceiver()
@@ -253,11 +268,93 @@ class BlockerAccessibilityService : AccessibilityService() {
                 startActivity(backToWizard)
             } catch (_: Exception) {
             }
-        } else if (areAllPermissionsGrantedCached(force = true)) {
+        } else {
             GuardForegroundService.start(this)
-            if (!isPhoneLockedOrScreenOff() && FocusPetManager.isFloatingBuddyEnabled(this)) {
+            startWatchdog()
+            if (!isPhoneLockedOrScreenOff() &&
+                PermissionHelper.hasOverlayPermission(this) &&
+                FocusPetManager.isFloatingBuddyEnabled(this)
+            ) {
                 FloatingPetOverlayManager.showPersistentPet(this, showGreetingBubble = false)
             }
+        }
+    }
+
+    private fun startWatchdog() {
+        if (watchdogRunning) return
+        watchdogRunning = true
+        mainHandler.postDelayed(watchdogRunnable, 600L)
+    }
+
+    private fun stopWatchdog() {
+        watchdogRunning = false
+        mainHandler.removeCallbacks(watchdogRunnable)
+    }
+
+    /**
+     * Periodic foreground safety net: catches missed/throttled accessibility events
+     * while respecting screen lock, notification shade, unlock grace, and Recents.
+     */
+    private fun enforceForegroundBlock() {
+        if (!Prefs.isSetupCompleted(this)) return
+        if (isPhoneLockedOrScreenOff()) return
+        if (isNotificationShadeExpanded()) return
+        if (appLockOverlay?.isShowing == true && appLockOverlay?.isAttachedOrPending == true) return
+        if (appLockOverlay?.isShowing == true) appLockOverlay?.dismiss()
+        val now = System.currentTimeMillis()
+        if (now - lastDismissToHomeMs < 1200L || now - lastUnlockTimeMs < 900L) return
+        if (UsageHelper.isGoalCompleted(this) || FocusPetManager.isBonusTimeActive(this)) return
+
+        val root = rootInActiveWindow ?: return
+        val rootPkg = try { root.packageName?.toString() } catch (_: Exception) { null } ?: return
+        if (rootPkg == packageName) return
+        if (launcherPkgs.contains(rootPkg)) return
+        if (isSafeSystemOrTransientPackage(rootPkg)) return
+        if (installerPkgs.contains(rootPkg) || tamperWatchSettingsPkgs.contains(rootPkg)) return
+
+        if (YouTubeGuard.isYouTubePackage(rootPkg) && !Prefs.isYouTubeExplicitlyBlocked(this)) {
+            val outcome = YouTubeGuard.evaluate(
+                root,
+                resources.displayMetrics.heightPixels,
+                resources.displayMetrics.widthPixels
+            )
+            if (outcome.result != YouTubeGuard.Result.ALLOW) {
+                showYouTubeBlock(outcome)
+            } else if (outcome.verifiedStudy) {
+                reelOverlay?.dismiss()
+            }
+            return
+        }
+
+        val allowed = Prefs.getStudyApps(this).contains(rootPkg) ||
+            Prefs.getEssentialApps(this).contains(rootPkg)
+        if (allowed) return
+
+        refreshLaunchableAppsCache(force = false)
+        if (isBlockablePackage(rootPkg)) {
+            reelOverlay?.dismiss()
+            showInstantLockNow(rootPkg, isTamper = false)
+        }
+    }
+
+    private fun showYouTubeBlock(outcome: YouTubeGuard.EvalOutcome) {
+        val wasAlreadyShowing = reelOverlay?.isShowing == true
+        reelOverlay?.show(
+            outcome = outcome,
+            onBackClicked = {
+                ytClearStreak = 0
+                performGlobalAction(GLOBAL_ACTION_BACK)
+            },
+            onHomeClicked = {
+                ytClearStreak = 0
+                lastDismissToHomeMs = System.currentTimeMillis()
+                performGlobalAction(GLOBAL_ACTION_HOME)
+            }
+        )
+        val nowYtAngry = System.currentTimeMillis()
+        if (!wasAlreadyShowing && nowYtAngry - lastAngryBubbleMs >= 2800L) {
+            lastAngryBubbleMs = nowYtAngry
+            FocusPetManager.onDistractionBlocked(this)
         }
     }
 
@@ -431,21 +528,20 @@ class BlockerAccessibilityService : AccessibilityService() {
         if (isCallOrDialerPackage(pkg)) return true
 
         val low = pkg.lowercase(Locale.ROOT)
-        return low.contains("systemui") ||
-            low.contains("inputmethod") ||
-            low.contains("keyboard") ||
+        return low.contains(".systemui") ||
+            low == "com.android.systemui" ||
+            low.contains(".inputmethod") ||
             low.contains("gboard") ||
             low.contains("swiftkey") ||
             low.contains("latinime") ||
-            low.contains("messaging") ||
-            low.endsWith(".mms") ||
             low == "com.android.mms" ||
-            low.contains("notification") ||
-            low.contains("minusscreen") ||
+            low == "com.google.android.apps.messaging" ||
+            low.endsWith(".mms") ||
+            low.endsWith(".messaging") ||
             low.contains("keyguard") ||
             low.contains("lockscreen") ||
+            low.contains("minusscreen") ||
             low.contains("fashiongallery") ||
-            low.contains("cleanmaster") ||
             low.contains("biometric")
     }
 
@@ -561,35 +657,11 @@ class BlockerAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun getActiveApplicationPackage(event: AccessibilityEvent): String? {
-        val sourceWinType = try {
-            event.source?.window?.type
-        } catch (_: Exception) {
-            null
-        }
-        if (sourceWinType == AccessibilityWindowInfo.TYPE_INPUT_METHOD ||
-            sourceWinType == AccessibilityWindowInfo.TYPE_SYSTEM ||
-            sourceWinType == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY ||
-            sourceWinType == AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER
-        ) {
-            return null
-        }
-
+    private fun getActiveApplicationPackage(): String? {
         val root = rootInActiveWindow ?: return null
         val rootPkg = root.packageName?.toString()
         if (rootPkg.isNullOrBlank()) return null
-
         if (isSafeSystemOrTransientPackage(rootPkg)) return null
-
-        val eventPkg = event.packageName?.toString()
-        if (eventPkg != null && eventPkg != rootPkg &&
-            !installerPkgs.contains(rootPkg) &&
-            !tamperWatchSettingsPkgs.contains(rootPkg) &&
-            !alwaysBlockableApps.contains(rootPkg)
-        ) {
-            return null
-        }
-
         return rootPkg
     }
 
@@ -620,7 +692,6 @@ class BlockerAccessibilityService : AccessibilityService() {
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             isTransientOrRecentsUiClass(eventPkgStr, event.className?.toString())
         ) {
-            cancelPendingLock()
             val clsLow = event.className?.toString()?.lowercase(Locale.ROOT) ?: ""
             if (clsLow.contains("recents") || clsLow.contains("overview") || clsLow.contains("taskview")) {
                 appLockOverlay?.dismiss()
@@ -629,9 +700,10 @@ class BlockerAccessibilityService : AccessibilityService() {
             return
         }
 
-        val forcePermCheck = type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-        // Setup not finished yet -> stay completely passive
-        if (!Prefs.isSetupCompleted(this) || !areAllPermissionsGrantedCached(force = forcePermCheck)) {
+        // Setup not finished yet -> stay completely passive.
+        // Do NOT require battery/admin/usage permissions here so revoking an exemption
+        // never silently disables app blocking.
+        if (!Prefs.isSetupCompleted(this)) {
             cancelPendingLock()
             cancelPendingTamperHome()
             appLockOverlay?.dismiss()
@@ -639,10 +711,10 @@ class BlockerAccessibilityService : AccessibilityService() {
             return
         }
 
-        // If our own FocusGate WindowManager overlay is already on screen:
-        // - Always step aside for Incoming Calls / Dialer / Goal Complete / Allowed Study & Essential Apps
-        // - Hand off smoothly to YouTube Smart Study Mode if user launches YouTube from Recents/Notification
-        // - Step aside when user genuinely returns to Home Launcher (unless we just triggered a tamper warning!)
+        if (appLockOverlay?.isShowing == true && appLockOverlay?.isAttachedOrPending != true) {
+            appLockOverlay?.dismiss()
+        }
+
         if (appLockOverlay?.isShowing == true) {
             val nowMs = System.currentTimeMillis()
             val curRootPkg = try { rootInActiveWindow?.packageName?.toString() } catch (_: Exception) { null }
@@ -661,13 +733,15 @@ class BlockerAccessibilityService : AccessibilityService() {
                 val isAllowedApp = checkPkg == packageName ||
                     Prefs.getStudyApps(this).contains(checkPkg) ||
                     Prefs.getEssentialApps(this).contains(checkPkg)
-                val isYouTubeHandoff = YouTubeGuard.isYouTubePackage(checkPkg) && nowMs >= suppressAutoDismissUntilMs
+                val isYouTubeHandoff = YouTubeGuard.isYouTubePackage(checkPkg) &&
+                    !Prefs.isYouTubeExplicitlyBlocked(this) &&
+                    nowMs >= suppressAutoDismissUntilMs
                 if (isCallOrDialer || isAllowedApp || isYouTubeHandoff) {
                     cancelPendingTamperHome()
                     appLockOverlay?.dismiss()
                     return
                 }
-                if (nowMs >= suppressAutoDismissUntilMs && (nowMs - lastLockShownMs) >= 450L && launcherPkgs.contains(checkPkg)) {
+                if (!lastLockWasTamper && nowMs >= suppressAutoDismissUntilMs && (nowMs - lastLockShownMs) >= 450L && launcherPkgs.contains(checkPkg)) {
                     appLockOverlay?.dismiss()
                     return
                 }
@@ -677,7 +751,6 @@ class BlockerAccessibilityService : AccessibilityService() {
 
         // If Notification Shade / Control Center is pulled down -> do nothing!
         if (isNotificationShadeExpanded()) {
-            cancelPendingLock()
             return
         }
 
@@ -685,7 +758,6 @@ class BlockerAccessibilityService : AccessibilityService() {
         Prefs.ensureBaselineSnapshot(this)
 
         // Check Home Screen / Launcher FIRST so swiping on display NEVER flashes popup!
-        // Also check FocusGate uninstall dialog BEFORE dismissing overlay so there is ZERO double-flash!
         val rawRootPkg = try { rootInActiveWindow?.packageName?.toString() } catch (_: Exception) { null }
         if (rawRootPkg != null && launcherPkgs.contains(rawRootPkg)) {
             cancelPendingLock()
@@ -702,16 +774,11 @@ class BlockerAccessibilityService : AccessibilityService() {
             return
         }
 
-        // Daily Goal Completed OR Earned Bonus Time ("कमाओ और चलाओ") active -> unlock smoothly!
         val goalDone = UsageHelper.isGoalCompleted(this) || FocusPetManager.isBonusTimeActive(this)
         val studyApps = Prefs.getStudyApps(this)
         val essentialApps = Prefs.getEssentialApps(this)
 
-        val activePkg = getActiveApplicationPackage(event)
-        if (activePkg == null) {
-            cancelPendingLock()
-            return
-        }
+        val activePkg = getActiveApplicationPackage() ?: return
 
         // Ignore scroll events outside YouTube so swiping screens never triggers false popups
         if (type == AccessibilityEvent.TYPE_VIEW_SCROLLED && !YouTubeGuard.isYouTubePackage(activePkg)) {
@@ -725,7 +792,7 @@ class BlockerAccessibilityService : AccessibilityService() {
                 val blockedOverlayPkg = detectVisibleBlockedOverlayOrSplitWindow(studyApps, essentialApps)
                 if (blockedOverlayPkg != null) {
                     reelOverlay?.dismiss()
-                    showInstantLockNow(blockedOverlayPkg)
+                    showInstantLockNow(blockedOverlayPkg, isTamper = false)
                     return
                 }
             }
@@ -742,7 +809,7 @@ class BlockerAccessibilityService : AccessibilityService() {
         }
 
         // 3. Settings / Security / Battery -> Normal settings stay 100% OPEN;
-        //    ONLY FocusGate tamper screens (Accessibility/Admin/ForceStop/Uninstall) get blocked!
+        //    ONLY FocusGate tamper screens get blocked!
         if (tamperWatchSettingsPkgs.contains(activePkg)) {
             cancelPendingLock()
             reelOverlay?.dismiss()
@@ -761,8 +828,8 @@ class BlockerAccessibilityService : AccessibilityService() {
             return
         }
 
-        // 5. YouTube Smart Study Mode -> Study videos play smoothly; Shorts & non-study long videos blocked!
-        if (YouTubeGuard.isYouTubePackage(activePkg)) {
+        // 5. YouTube Smart Study Mode (unless explicitly blocked by user from dashboard)
+        if (YouTubeGuard.isYouTubePackage(activePkg) && !Prefs.isYouTubeExplicitlyBlocked(this)) {
             cancelPendingLock()
             appLockOverlay?.dismiss()
             val now = System.currentTimeMillis()
@@ -772,10 +839,13 @@ class BlockerAccessibilityService : AccessibilityService() {
             lastYtCheckTime = now
 
             val screenH = resources.displayMetrics.heightPixels
-            val outcome = YouTubeGuard.evaluate(rootInActiveWindow, screenH)
+            val outcome = YouTubeGuard.evaluate(rootInActiveWindow, screenH, resources.displayMetrics.widthPixels)
             when (outcome.result) {
                 YouTubeGuard.Result.ALLOW -> {
-                    if (reelOverlay?.isShowing == true) {
+                    if (outcome.verifiedStudy) {
+                        reelOverlay?.dismiss()
+                        ytClearStreak = 0
+                    } else if (reelOverlay?.isShowing == true) {
                         if (!outcome.isOnWatchScreen) {
                             ytClearStreak++
                             if (ytClearStreak >= 2) {
@@ -792,24 +862,7 @@ class BlockerAccessibilityService : AccessibilityService() {
                 YouTubeGuard.Result.BLOCK_SHORTS,
                 YouTubeGuard.Result.BLOCK_NON_STUDY_VIDEO -> {
                     ytClearStreak = 0
-                    val wasAlreadyShowing = reelOverlay?.isShowing == true
-                    reelOverlay?.show(
-                        outcome = outcome,
-                        onBackClicked = {
-                            ytClearStreak = 0
-                            performGlobalAction(GLOBAL_ACTION_BACK)
-                        },
-                        onHomeClicked = {
-                            ytClearStreak = 0
-                            lastDismissToHomeMs = System.currentTimeMillis()
-                            performGlobalAction(GLOBAL_ACTION_HOME)
-                        }
-                    )
-                    val nowYtAngry = System.currentTimeMillis()
-                    if (!wasAlreadyShowing && nowYtAngry - lastAngryBubbleMs >= 2800L) {
-                        lastAngryBubbleMs = nowYtAngry
-                        FocusPetManager.onDistractionBlocked(this)
-                    }
+                    showYouTubeBlock(outcome)
                 }
             }
             return
@@ -819,7 +872,7 @@ class BlockerAccessibilityService : AccessibilityService() {
         ytClearStreak = 0
         YouTubeGuard.resetSession()
 
-        // 6. Allowed Study Apps + Essential Apps -> run completely smoothly!
+        // 6. Chosen study/essential apps run smoothly; every unchosen app is blocked below.
         if (studyApps.contains(activePkg) || essentialApps.contains(activePkg)) {
             cancelPendingLock()
             appLockOverlay?.dismiss()
@@ -839,10 +892,9 @@ class BlockerAccessibilityService : AccessibilityService() {
             return
         }
 
-        // 7. Blockable App Check: Launchable Apps OR Explicit AI/Social Apps (Gemini, Chrome, Instagram, etc.)
+        // 7. Blockable App Check: Launchable Apps OR Explicit AI/Social Apps (Gemini, Chrome, Instagram, Muse, etc.)
         refreshLaunchableAppsCache(force = false)
-        val isBlockable = alwaysBlockableApps.contains(activePkg) || launchableAppPkgs.contains(activePkg)
-        if (!isBlockable) {
+        if (!isBlockablePackage(activePkg)) {
             cancelPendingLock()
             return
         }
@@ -852,8 +904,6 @@ class BlockerAccessibilityService : AccessibilityService() {
             return
         }
 
-        // Trigger on BOTH WINDOW_STATE_CHANGED (instant) AND throttled WINDOW_CONTENT_CHANGED (catches
-        // resumed apps, assistant overlays, or apps opened right during unlock grace!).
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             scheduleConfirmedAppLock(activePkg, delayMs = 50L)
         } else if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && (now - lastContentCheckTime) >= 220L) {
@@ -862,18 +912,36 @@ class BlockerAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun isBlockablePackage(pkg: String): Boolean {
+        if (alwaysBlockableApps.contains(pkg)) return true
+        if (launchableAppPkgs.contains(pkg)) return true
+        if (YouTubeGuard.isYouTubePackage(pkg) && Prefs.isYouTubeExplicitlyBlocked(this)) return true
+        return try {
+            packageManager.getLaunchIntentForPackage(pkg) != null
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun triggerTamperBlock(labelMsg: String) {
-        suppressAutoDismissUntilMs = System.currentTimeMillis() + 1200L
-        showInstantLockNow(labelMsg)
+        lastLockWasTamper = true
+        suppressAutoDismissUntilMs = System.currentTimeMillis() + 2500L
+        showInstantLockNow(labelMsg, isTamper = true)
         cancelPendingTamperHome()
         val r = Runnable {
             pendingTamperHomeRunnable = null
-            if (activeInstance === this && !isPhoneLockedOrScreenOff()) {
+            if (activeInstance !== this || isPhoneLockedOrScreenOff()) return@Runnable
+            val curPkg = try { rootInActiveWindow?.packageName?.toString() } catch (_: Exception) { null }
+            val stillOnTamperHost = curPkg == null ||
+                tamperWatchSettingsPkgs.contains(curPkg) ||
+                installerPkgs.contains(curPkg) ||
+                launcherPkgs.contains(curPkg)
+            if (stillOnTamperHost) {
                 performGlobalAction(GLOBAL_ACTION_HOME)
             }
         }
         pendingTamperHomeRunnable = r
-        mainHandler.postDelayed(r, 140L)
+        mainHandler.postDelayed(r, 400L)
     }
 
     private fun cancelPendingTamperHome() {
@@ -898,11 +966,13 @@ class BlockerAccessibilityService : AccessibilityService() {
             val currentRootPkg = rootInActiveWindow?.packageName?.toString() ?: return@Runnable
             if (currentRootPkg != targetPkg) return@Runnable
             if (launcherPkgs.contains(currentRootPkg) || isSafeSystemOrTransientPackage(currentRootPkg)) return@Runnable
-            if (Prefs.getStudyApps(this).contains(currentRootPkg) || Prefs.getEssentialApps(this).contains(currentRootPkg)) {
+            if (Prefs.getStudyApps(this).contains(currentRootPkg) ||
+                Prefs.getEssentialApps(this).contains(currentRootPkg)
+            ) {
                 return@Runnable
             }
 
-            showInstantLockNow(targetPkg)
+            showInstantLockNow(targetPkg, isTamper = false)
         }
         pendingLockRunnable = runnable
         mainHandler.postDelayed(runnable, delayMs)
@@ -914,7 +984,8 @@ class BlockerAccessibilityService : AccessibilityService() {
         pendingLockPkg = null
     }
 
-    private fun showInstantLockNow(blockedPkgOrMsg: String) {
+    private fun showInstantLockNow(blockedPkgOrMsg: String, isTamper: Boolean = false) {
+        lastLockWasTamper = isTamper
         FocusPetManager.onDistractionBlocked(this)
         lastLockShownMs = System.currentTimeMillis()
         val appLabel = try {
@@ -933,7 +1004,6 @@ class BlockerAccessibilityService : AccessibilityService() {
             val scoldText = FocusPetManager.getRandomAngryScold(appLabel)
             appLockOverlay?.show(blockedPkgOrMsg, scoldText, animateBubble = shouldAnimate)
         } else {
-            // Rare fallback only if overlay permission was somehow removed
             val intent = Intent(this, LockOverlayActivity::class.java).apply {
                 addFlags(
                     Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -950,137 +1020,158 @@ class BlockerAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * True only for a real, visible uninstall confirmation dialog close to FocusGate text.
+     */
     private fun isExplicitFocusGateUninstallDialog(root: AccessibilityNodeInfo?): Boolean {
         if (root == null) return false
-        var mentionsFocusGate = false
-        var mentionsUninstallConfirm = false
+        val screenH = resources.displayMetrics.heightPixels.coerceAtLeast(800)
+        val focusGateRects = mutableListOf<Rect>()
+        val confirmRects = mutableListOf<Rect>()
         var count = 0
 
         fun scan(node: AccessibilityNodeInfo?, depth: Int) {
-            if (node == null || depth > 24 || count > 260) return
+            if (node == null || depth > 24 || count > 400) return
             count++
-            val txt = node.text?.toString()?.lowercase(Locale.ROOT) ?: ""
-            val desc = node.contentDescription?.toString()?.lowercase(Locale.ROOT) ?: ""
-            val combined = "$txt $desc"
-
-            if (combined.contains("focusgate") || combined.contains("com.padhai.focusgate")) {
-                mentionsFocusGate = true
+            val rect = visibleOnScreenRect(node)
+            if (rect != null) {
+                val txt = node.text?.toString()?.lowercase(Locale.ROOT) ?: ""
+                val desc = node.contentDescription?.toString()?.lowercase(Locale.ROOT) ?: ""
+                val combined = "$txt $desc"
+                if (combined.contains("focusgate") || combined.contains("com.padhai.focusgate")) {
+                    focusGateRects.add(rect)
+                }
+                if (combined.contains("do you want to uninstall") ||
+                    combined.contains("do you want to delete") ||
+                    combined.contains("want to uninstall this app") ||
+                    combined.contains("uninstall this app") ||
+                    combined.contains("delete this app") ||
+                    combined.contains("इस ऐप को अनइंस्टॉल") ||
+                    combined.contains("अनइंस्टॉल करना चाहते") ||
+                    combined.contains("अनइंस्टॉल करने पर") ||
+                    combined.contains("uninstall focusgate")
+                ) {
+                    confirmRects.add(rect)
+                }
             }
-            if (combined.contains("do you want to uninstall") ||
-                combined.contains("do you want to delete") ||
-                combined.contains("uninstall this app") ||
-                combined.contains("delete this app") ||
-                combined.contains("uninstall?") ||
-                combined.contains("अभी अनइंस्टॉल करें") ||
-                combined.contains("अनइंस्टॉल करने पर") ||
-                combined.contains("अनइंस्टॉल करें") ||
-                combined.contains("इस ऐप को अनइंस्टॉल") ||
-                combined.contains("अनइंस्टाल") ||
-                combined.contains("uninstall focusgate")
-            ) {
-                mentionsUninstallConfirm = true
-            }
-            if (mentionsFocusGate && mentionsUninstallConfirm) return
             for (i in 0 until node.childCount) {
                 scan(node.getChild(i), depth + 1)
-                if (mentionsFocusGate && mentionsUninstallConfirm) return
             }
         }
 
         scan(root, 0)
-        return mentionsFocusGate && mentionsUninstallConfirm
+        if (focusGateRects.isEmpty() || confirmRects.isEmpty()) return false
+        val maxGap = (screenH * 0.55f).toInt()
+        return focusGateRects.any { f ->
+            confirmRects.any { c -> kotlin.math.abs(f.centerY() - c.centerY()) <= maxGap }
+        }
     }
 
+    /** Bounds of a node only if the user can actually see it on screen. */
+    private fun visibleOnScreenRect(node: AccessibilityNodeInfo): Rect? {
+        val visible = try { node.isVisibleToUser } catch (_: Exception) { false }
+        if (!visible) return null
+        val rect = Rect()
+        try {
+            node.getBoundsInScreen(rect)
+        } catch (_: Exception) {
+            return null
+        }
+        val dm = resources.displayMetrics
+        if (rect.width() <= 0 || rect.height() <= 0) return null
+        if (rect.bottom <= 0 || rect.top >= dm.heightPixels) return null
+        if (rect.right <= 0 || rect.left >= dm.widthPixels) return null
+        return rect
+    }
+
+    /**
+     * Visible-only + proximity check so a FocusGate row in a Settings list alongside
+     * another app's "App info" / "Turn off" button does not falsely flash the lock screen.
+     */
     private fun isFocusGateTamperScreen(root: AccessibilityNodeInfo?): Boolean {
         if (root == null) return false
-        var mentionsFocusGate = false
-        var mentionsTamperControl = false
-        var isDownloadedAppsHeader = false
-        var isDeviceAdminHeader = false
+        val screenH = resources.displayMetrics.heightPixels.coerceAtLeast(800)
+        val focusGateRects = mutableListOf<Rect>()
+        val tamperRects = mutableListOf<Rect>()
         var count = 0
 
         fun scan(node: AccessibilityNodeInfo?, depth: Int) {
             if (node == null || depth > 32 || count > 450) return
             count++
-            val txt = node.text?.toString()?.lowercase(Locale.ROOT) ?: ""
-            val desc = node.contentDescription?.toString()?.lowercase(Locale.ROOT) ?: ""
-            val combined = "$txt $desc"
+            val rect = visibleOnScreenRect(node)
+            if (rect != null) {
+                val txt = node.text?.toString()?.lowercase(Locale.ROOT) ?: ""
+                val desc = node.contentDescription?.toString()?.lowercase(Locale.ROOT) ?: ""
+                val combined = "$txt $desc"
 
-            if (combined.contains("focusgate") || combined.contains("com.padhai.focusgate")) {
-                mentionsFocusGate = true
-            }
+                if (combined.contains("focusgate") || combined.contains("com.padhai.focusgate")) {
+                    focusGateRects.add(rect)
+                }
 
-            if (combined.contains("डाउनलोड किए गए ऐप्लिकेशन") ||
-                combined.contains("डाउनलोड किए गए ऐप्स") ||
-                combined.contains("downloaded apps") ||
-                combined.contains("downloaded services") ||
-                combined.contains("installed services")
-            ) {
-                isDownloadedAppsHeader = true
-            }
+                val isHeaderOrControl =
+                    combined.contains("डाउनलोड किए गए ऐप्लिकेशन") ||
+                        combined.contains("डाउनलोड किए गए ऐप्स") ||
+                        combined.contains("downloaded apps") ||
+                        combined.contains("downloaded services") ||
+                        combined.contains("installed services") ||
+                        combined.contains("device admin") ||
+                        combined.contains("डिवाइस एडमिन") ||
+                        combined.contains("डिवाइस व्यवस्थापक") ||
+                        combined.contains("सक्रिय एडमिन") ||
+                        combined.contains("का इस्तेमाल करें") ||
+                        combined.contains("use focusgate") ||
+                        combined.contains("बंद करनी है") ||
+                        combined.contains("turn off") ||
+                        combined.contains("बलपूर्वक रोकें") ||
+                        combined.contains("जबरन रोकें") ||
+                        combined.contains("ज़बरन रोकें") ||
+                        combined.contains("force stop") ||
+                        combined.contains("अनइंस्टॉल") ||
+                        combined.contains("अनइंस्टाल") ||
+                        combined.contains("uninstall") ||
+                        combined.contains("डेटा साफ़") ||
+                        combined.contains("डेटा साफ") ||
+                        combined.contains("डेटा मिटा") ||
+                        combined.contains("clear data") ||
+                        combined.contains("clear storage") ||
+                        combined.contains("deactivate") ||
+                        combined.contains("remove active admin") ||
+                        combined.contains("निष्क्रिय") ||
+                        combined.contains("डिसेबल") ||
+                        combined.contains("बैटरी बचतकर्ता") ||
+                        combined.contains("बैकग्राउंड ऐप्स प्रतिबंधित") ||
+                        combined.contains("restrict background") ||
+                        combined.contains("ऐप्लिकेशन की जानकारी") ||
+                        combined.contains("ऐप जानकारी") ||
+                        combined.contains("app info") ||
+                        combined.contains("usage access") ||
+                        combined.contains("उपयोग डेटा पहुँच") ||
+                        combined.contains("उपयोग पहुँच") ||
+                        combined.contains("display over other apps") ||
+                        combined.contains("अन्य ऐप्स पर") ||
+                        combined.contains("allow restricted settings") ||
+                        combined.contains("restricted settings") ||
+                        combined.contains("प्रतिबंधित सेटिंग")
 
-            if (combined.contains("device admin") ||
-                combined.contains("डिवाइस एडमिन") ||
-                combined.contains("डिवाइस व्यवस्थापक") ||
-                combined.contains("सक्रिय एडमिन")
-            ) {
-                isDeviceAdminHeader = true
-            }
-
-            if (combined.contains("का इस्तेमाल करें") ||
-                combined.contains("use focusgate") ||
-                combined.contains("बंद करनी है") ||
-                combined.contains("turn off") ||
-                combined.contains("बलपूर्वक रोकें") ||
-                combined.contains("जबरन रोकें") ||
-                combined.contains("ज़बरन रोकें") ||
-                combined.contains("force stop") ||
-                combined.contains("अनइंस्टॉल") ||
-                combined.contains("अनइंस्टाल") ||
-                combined.contains("uninstall") ||
-                combined.contains("डेटा साफ़") ||
-                combined.contains("डेटा साफ") ||
-                combined.contains("डेटा मिटा") ||
-                combined.contains("clear data") ||
-                combined.contains("clear storage") ||
-                combined.contains("deactivate") ||
-                combined.contains("remove active admin") ||
-                combined.contains("निष्क्रिय") ||
-                combined.contains("डिसेबल") ||
-                combined.contains("बैटरी बचतकर्ता") ||
-                combined.contains("बैकग्राउंड ऐप्स प्रतिबंधित") ||
-                combined.contains("restrict background") ||
-                combined.contains("ऐप्लिकेशन की जानकारी") ||
-                combined.contains("ऐप जानकारी") ||
-                combined.contains("app info") ||
-                combined.contains("usage access") ||
-                combined.contains("उपयोग डेटा पहुँच") ||
-                combined.contains("उपयोग पहुँच") ||
-                combined.contains("display over other apps") ||
-                combined.contains("अन्य ऐप्स पर") ||
-                combined.contains("allow restricted settings") ||
-                combined.contains("restricted settings") ||
-                combined.contains("प्रतिबंधित सेटिंग")
-            ) {
-                mentionsTamperControl = true
-            }
-
-            if (mentionsFocusGate && (mentionsTamperControl || isDownloadedAppsHeader || isDeviceAdminHeader)) {
-                return
+                if (isHeaderOrControl) {
+                    tamperRects.add(rect)
+                }
             }
             for (i in 0 until node.childCount) {
                 scan(node.getChild(i), depth + 1)
-                if (mentionsFocusGate && (mentionsTamperControl || isDownloadedAppsHeader || isDeviceAdminHeader)) {
-                    return
-                }
             }
         }
 
         scan(root, 0)
-        return mentionsFocusGate && (mentionsTamperControl || isDownloadedAppsHeader || isDeviceAdminHeader)
+        if (focusGateRects.isEmpty() || tamperRects.isEmpty()) return false
+        val maxGap = (screenH * 0.65f).toInt()
+        return focusGateRects.any { f ->
+            tamperRects.any { t -> kotlin.math.abs(f.centerY() - t.centerY()) <= maxGap }
+        }
     }
 
     override fun onInterrupt() {
+        stopWatchdog()
         cancelPendingLock()
         cancelPendingTamperHome()
         appLockOverlay?.dismiss()
@@ -1090,6 +1181,7 @@ class BlockerAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        stopWatchdog()
         if (activeInstance === this) activeInstance = null
         cancelPendingLock()
         cancelPendingTamperHome()
@@ -1139,13 +1231,39 @@ private class InstantAppLockOverlay(
     var isShowing: Boolean = false
         private set
 
+    @Volatile
+    private var pendingShow: Boolean = false
+
+    val isAttachedOrPending: Boolean
+        get() = pendingShow || rootView?.isAttachedToWindow == true
+
+    @Volatile
+    private var showGeneration = 0
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post { block() }
+        }
+    }
+
     fun show(blockedPkgOrMsg: String, scoldText: String = "", animateBubble: Boolean = false) {
-        mainHandler.post {
+        val generation = ++showGeneration
+        pendingShow = true
+        isShowing = true
+        runOnMain block@{
+            if (generation != showGeneration) return@block
+            pendingShow = false
             if (!PermissionHelper.hasOverlayPermission(ctx)) {
-                if (rootView != null) dismissInternal()
-                return@post
+                if (rootView != null) dismissInternal() else isShowing = false
+                return@block
             }
             cancelPendingDismiss()
+            if (rootView != null && rootView?.isAttachedToWindow != true) {
+                dismissInternal()
+                isShowing = true
+            }
 
             Prefs.ensureDailyReset(ctx)
             val studied = UsageHelper.getTodayStudiedMinutes(ctx)
@@ -1169,7 +1287,7 @@ private class InstantAppLockOverlay(
                         b.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(180L).start()
                     }
                 }
-                return@post
+                return@block
             }
 
             val container = object : FrameLayout(ctx) {
@@ -1527,12 +1645,13 @@ private class InstantAppLockOverlay(
     }
 
     fun dismissDelayed(delayMs: Long) {
-        mainHandler.post {
+        val generation = showGeneration
+        runOnMain block@{
             cancelPendingDismiss()
-            if (rootView == null) return@post
+            if (rootView == null) return@block
             val r = Runnable {
                 pendingDismissRunnable = null
-                dismissInternal()
+                if (generation == showGeneration) dismissInternal()
             }
             pendingDismissRunnable = r
             mainHandler.postDelayed(r, delayMs)
@@ -1540,7 +1659,10 @@ private class InstantAppLockOverlay(
     }
 
     fun dismiss() {
-        mainHandler.post { dismissInternal() }
+        showGeneration++
+        pendingShow = false
+        isShowing = false
+        runOnMain { dismissInternal() }
     }
 
     private fun dismissInternal() {
@@ -1566,6 +1688,7 @@ private class InstantAppLockOverlay(
         remPillTv = null
         footerTvRef = null
         isShowing = false
+        pendingShow = false
         FloatingPetOverlayManager.setTemporarilyHidden(HIDE_OWNER, false)
     }
 }

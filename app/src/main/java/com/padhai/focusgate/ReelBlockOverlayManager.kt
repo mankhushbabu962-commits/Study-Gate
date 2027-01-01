@@ -18,8 +18,8 @@ import android.widget.TextView
 /**
  * FocusGate — Clean White & Royal Blue YouTube Shorts & Entertainment Video Blocker Overlay
  * - Embeds the animated buddy avatar right above a directional Speech Bubble (Silent, NO Voice/TTS)
- * - Updates mode/title/description IN PLACE without tearing down the WindowManager view
- * - Delays dismiss slightly after Back/Home so Shorts never flash during transition
+ * - Uses showGeneration + pendingShow + isAttached checks so stale runnables never wedge/flash
+ * - Uses 900ms transition dismiss delay so Shorts don't flash on Back without freezing on Home
  */
 class ReelBlockOverlayManager(private val ctx: Context) {
 
@@ -47,14 +47,40 @@ class ReelBlockOverlayManager(private val ctx: Context) {
     var isShowing: Boolean = false
         private set
 
+    @Volatile
+    private var pendingShow: Boolean = false
+
+    val isAttachedOrPending: Boolean
+        get() = pendingShow || overlayView?.isAttachedToWindow == true
+
+    @Volatile
+    private var showGeneration = 0
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post { block() }
+        }
+    }
+
     fun show(outcome: YouTubeGuard.EvalOutcome, onBackClicked: () -> Unit, onHomeClicked: () -> Unit) {
         val mode = outcome.result
-        mainHandler.post {
+        val generation = ++showGeneration
+        pendingShow = true
+        isShowing = true
+        runOnMain block@{
+            if (generation != showGeneration) return@block
+            pendingShow = false
             if (!PermissionHelper.hasOverlayPermission(ctx)) {
-                if (overlayView != null) dismissInternal()
-                return@post
+                if (overlayView != null) dismissInternal() else isShowing = false
+                return@block
             }
             cancelPendingDismiss()
+            if (overlayView != null && overlayView?.isAttachedToWindow != true) {
+                dismissInternal()
+                isShowing = true
+            }
             actionInFlight = false
             activeBackAction = onBackClicked
             activeHomeAction = onHomeClicked
@@ -78,7 +104,7 @@ class ReelBlockOverlayManager(private val ctx: Context) {
                 } else {
                     footerTvRef?.text = "आज के लक्ष्य में ${remaining / 60}h ${remaining % 60}m बाकी हैं"
                 }
-                return@post
+                return@block
             }
 
             val frame = FrameLayout(ctx).apply {
@@ -193,7 +219,7 @@ class ReelBlockOverlayManager(private val ctx: Context) {
                     if (actionInFlight) return@setOnClickListener
                     actionInFlight = true
                     activeBackAction?.invoke()
-                    scheduleDismissAfterTransition(180L)
+                    scheduleDismissAfterTransition(900L)
                 }
             }
 
@@ -202,7 +228,7 @@ class ReelBlockOverlayManager(private val ctx: Context) {
                     if (actionInFlight) return@setOnClickListener
                     actionInFlight = true
                     activeHomeAction?.invoke()
-                    scheduleDismissAfterTransition(160L)
+                    scheduleDismissAfterTransition(900L)
                 }
             }
 
@@ -341,9 +367,10 @@ class ReelBlockOverlayManager(private val ctx: Context) {
 
     private fun scheduleDismissAfterTransition(delayMs: Long) {
         cancelPendingDismiss()
+        val generation = showGeneration
         val r = Runnable {
             pendingDismissRunnable = null
-            dismissInternal()
+            if (generation == showGeneration) dismissInternal()
         }
         pendingDismissRunnable = r
         mainHandler.postDelayed(r, delayMs)
@@ -355,7 +382,10 @@ class ReelBlockOverlayManager(private val ctx: Context) {
     }
 
     fun dismiss() {
-        mainHandler.post { dismissInternal() }
+        showGeneration++
+        pendingShow = false
+        isShowing = false
+        runOnMain { dismissInternal() }
     }
 
     private fun dismissInternal() {
@@ -385,6 +415,7 @@ class ReelBlockOverlayManager(private val ctx: Context) {
         activeHomeAction = null
         currentMode = null
         isShowing = false
+        pendingShow = false
         FloatingPetOverlayManager.setTemporarilyHidden(HIDE_OWNER, false)
     }
 }

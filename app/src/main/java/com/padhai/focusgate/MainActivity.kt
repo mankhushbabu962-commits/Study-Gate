@@ -20,6 +20,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import android.provider.Settings
 import androidx.appcompat.app.AppCompatActivity
 
 class MainActivity : AppCompatActivity() {
@@ -27,6 +28,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var ringView: StudyProgressRingView
     private lateinit var statusPillTv: TextView
     private lateinit var carryoverNoteTv: TextView
+    private lateinit var permWarningCard: LinearLayout
+    private lateinit var permWarningBody: LinearLayout
     private lateinit var morningBadgeTv: TextView
     private lateinit var morningStatusTv: TextView
     private lateinit var btnMorningUpdate: Button
@@ -124,7 +127,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun needsWizard(): Boolean {
         if (!Prefs.isSetupCompleted(this)) return true
-        if (!PermissionHelper.areAllMandatoryPermissionsGranted(this)) return true
+        // Only the two permissions required for blocking force the wizard.
+        // Usage/Battery/Admin issues show actionable fix buttons on the dashboard.
+        if (!PermissionHelper.isAccessibilityEnabled(this)) return true
+        if (!PermissionHelper.hasOverlayPermission(this)) return true
         return false
     }
 
@@ -757,7 +763,21 @@ class MainActivity : AppCompatActivity() {
         }
         guardCard.addView(guardBadgeTv)
 
+        // --- ACTIONABLE PERMISSION WARNING CARD (shown only if Usage/Battery/Admin missing) ---
+        permWarningCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiKit.roundedBox(this@MainActivity, UiKit.AMBER_SOFT, UiKit.AMBER_DARK, 18, 1)
+            val p = UiKit.dp(this@MainActivity, 14)
+            setPadding(p, p, p, p)
+            visibility = View.GONE
+        }
+        permWarningBody = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        permWarningCard.addView(permWarningBody)
+
         root.addView(topCard)
+        root.addView(permWarningCard, cardGap)
         root.addView(ringCard, cardGap)
         root.addView(petCard, cardGap)
         root.addView(gridCard, cardGap)
@@ -1015,12 +1035,13 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val pm = packageManager
+        val isLastStudyApp = isStudy && pkgs.size <= 1
         for (pkg in pkgs.sorted()) {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 background = UiKit.roundedBox(this@MainActivity, UiKit.BG_SCREEN, UiKit.BORDER_LIGHT, 13, 1)
-                setPadding(UiKit.dp(this@MainActivity, 10), UiKit.dp(this@MainActivity, 9), UiKit.dp(this@MainActivity, 12), UiKit.dp(this@MainActivity, 9))
+                setPadding(UiKit.dp(this@MainActivity, 10), UiKit.dp(this@MainActivity, 9), UiKit.dp(this@MainActivity, 10), UiKit.dp(this@MainActivity, 9))
             }
             val dot = View(this).apply {
                 background = UiKit.roundedBox(
@@ -1056,11 +1077,53 @@ class MainActivity : AppCompatActivity() {
                 textSize = 13.5f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(UiKit.INK_DARK)
-                setPadding(UiKit.dp(this@MainActivity, 9), 0, 0, 0)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(UiKit.dp(this@MainActivity, 9), 0, UiKit.dp(this@MainActivity, 8), 0)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val blockBtn = TextView(this).apply {
+                text = if (isLastStudyApp) "अंतिम" else "ब्लॉक करें"
+                textSize = 11f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(if (isLastStudyApp) UiKit.INK_MUTED else UiKit.RED_WARN)
+                background = UiKit.roundedBox(
+                    this@MainActivity,
+                    if (isLastStudyApp) UiKit.BG_SCREEN else UiKit.RED_SOFT,
+                    if (isLastStudyApp) UiKit.BORDER_LIGHT else Color.TRANSPARENT,
+                    999,
+                    if (isLastStudyApp) 1 else 0
+                )
+                setPadding(UiKit.dp(this@MainActivity, 10), UiKit.dp(this@MainActivity, 5), UiKit.dp(this@MainActivity, 10), UiKit.dp(this@MainActivity, 5))
+                setOnClickListener {
+                    if (isLastStudyApp) {
+                        Toast.makeText(this@MainActivity, "कम से कम 1 पढ़ाई वाला ऐप रहना ज़रूरी है।", Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
+                    val note = if (YouTubeGuard.isYouTubePackage(pkg)) {
+                        "क्या आप '$label' को पूरी तरह ब्लॉक करना चाहते हैं? इसके बाद YouTube के पढ़ाई वीडियो भी लक्ष्य पूरा होने तक नहीं खुलेंगे।"
+                    } else {
+                        "क्या आप '$label' को ब्लॉक करना चाहते हैं? सुरक्षा के लिए इसे बाद में दोबारा जोड़ा नहीं जा सकेगा।"
+                    }
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("ऐप ब्लॉक करें?")
+                        .setMessage(note)
+                        .setPositiveButton("हाँ, ब्लॉक करें") { _, _ ->
+                            if (Prefs.removeAllowedApp(this@MainActivity, pkg)) {
+                                Toast.makeText(this@MainActivity, "$label अब ब्लॉक कर दिया गया है।", Toast.LENGTH_SHORT).show()
+                                refreshDashboard()
+                            } else {
+                                Toast.makeText(this@MainActivity, "कम से कम 1 पढ़ाई वाला ऐप रहना ज़रूरी है।", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                        .setNegativeButton("रद्द करें", null)
+                        .show()
+                }
             }
             row.addView(dot)
             row.addView(iv)
             row.addView(tv)
+            row.addView(blockBtn)
             container.addView(
                 row,
                 LinearLayout.LayoutParams(
@@ -1071,7 +1134,70 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun refreshPermissionWarning() {
+        val usageOk = PermissionHelper.hasUsageAccess(this)
+        val batOk = PermissionHelper.isBatteryUnrestricted(this)
+        val admOk = PermissionHelper.isDeviceAdminActive(this)
+
+        permWarningBody.removeAllViews()
+        if (usageOk && batOk && admOk) {
+            permWarningCard.visibility = View.GONE
+            return
+        }
+        permWarningCard.visibility = View.VISIBLE
+
+        val hdr = TextView(this).apply {
+            text = "ध्यान दें: कुछ सुरक्षा अनुमतियाँ बंद हैं"
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(UiKit.AMBER_DARK)
+            setPadding(0, 0, 0, UiKit.dp(this@MainActivity, 6))
+        }
+        permWarningBody.addView(hdr)
+
+        val btnLp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = UiKit.dp(this@MainActivity, 6) }
+
+        if (!usageOk) {
+            val tv = TextView(this).apply {
+                text = "• Usage Access बंद है — पढ़ाई का समय 0h 0m पर अटक जाएगा।"
+                textSize = 12f
+                setTextColor(UiKit.INK_DARK)
+            }
+            val btn = UiKit.primaryButton(this, "Usage Access चालू करें").apply {
+                textSize = 12.5f
+                setOnClickListener {
+                    try {
+                        startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                    } catch (_: Exception) {
+                        PermissionHelper.openAppDetailsSettings(this@MainActivity)
+                    }
+                }
+            }
+            permWarningBody.addView(tv)
+            permWarningBody.addView(btn, btnLp)
+        }
+        if (!batOk) {
+            val btn = UiKit.softButton(this, "Battery Saver छूट चालू करें").apply {
+                textSize = 12f
+                setOnClickListener { PermissionHelper.openBatteryUnrestrictedSettings(this@MainActivity) }
+            }
+            permWarningBody.addView(btn, btnLp)
+        }
+        if (!admOk) {
+            val btn = UiKit.outlineButton(this, "Device Admin सुरक्षा चालू करें", UiKit.ROYAL_BLUE_DEEP).apply {
+                textSize = 12f
+                background = UiKit.roundedBox(this@MainActivity, Color.WHITE, UiKit.BORDER_BLUE, 14, 1)
+                setOnClickListener { PermissionHelper.openDeviceAdminPrompt(this@MainActivity) }
+            }
+            permWarningBody.addView(btn, btnLp)
+        }
+    }
+
     private fun refreshDashboard() {
+        refreshPermissionWarning()
         refreshPetAndCoinsUi()
         val studied = UsageHelper.getTodayStudiedMinutes(this, forceRefresh = true)
         val goal = Prefs.getGoalMinutes(this)
@@ -1139,8 +1265,9 @@ class MainActivity : AppCompatActivity() {
         renderAppRows(essentialAppsHolder, Prefs.getEssentialApps(this), false, "फ़ोन कॉल और SMS अपने-आप खुले हैं")
 
         val accOk = if (PermissionHelper.isAccessibilityEnabled(this)) "चालू" else "बंद"
+        val usageOk = if (PermissionHelper.hasUsageAccess(this)) "चालू" else "बंद"
         val batOk = if (PermissionHelper.isBatteryUnrestricted(this)) "छूट" else "जाँचें"
         val admOk = if (PermissionHelper.isDeviceAdminActive(this)) "चालू" else "बंद"
-        guardBadgeTv.text = "लॉक कवच: $accOk  •  बैटरी: $batOk  •  Admin: $admOk"
+        guardBadgeTv.text = "लॉक: $accOk  •  Usage: $usageOk  •  बैटरी: $batOk  •  Admin: $admOk"
     }
 }

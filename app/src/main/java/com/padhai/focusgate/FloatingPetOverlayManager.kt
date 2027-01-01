@@ -1,9 +1,11 @@
 package com.padhai.focusgate
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.AnimatorSet
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
-import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
@@ -17,13 +19,15 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.abs
+import kotlin.random.Random
 
 /**
- * Draggable Floating Study Buddy Overlay (Silent — Speech Bubble Mode, Zero Voice/TTS):
+ * Draggable & Wandering Floating Study Buddy Overlay (Silent — Speech Bubble Mode, Zero Voice/TTS):
  * - NEVER destroys and re-adds the overlay window when updating mood/message -> 100% ZERO FLASH!
- * - Shows a crisp directional speech bubble (TailSide.LEFT / RIGHT) right beside the character
- * - Clean White & Royal Blue (#1D4ED8) styling (or red warning styling when angry)
- * - Uses owner-tagged setTemporarilyHidden() so overlapping AppLock & ReelLock overlays never unhide early
+ * - Gently wanders around the screen while idle; pauses while dragged, hidden, or showing a bubble
+ * - Fixes v16 animator cancel bug so onAnimationEnd never overwrites anchor coordinates on drag/tap
+ * - Tapping shows a silent playful speech bubble reaction (never dismisses block screens or opens app)
+ * - Clean White & Royal Blue (#1D4ED8) directional SpeechBubbleDrawable (LEFT / RIGHT tail)
  */
 object FloatingPetOverlayManager {
 
@@ -44,6 +48,109 @@ object FloatingPetOverlayManager {
     private var petAnchorY: Int = 0
     private var isBubbleOnLeftOfPet: Boolean = true
     private var lastBubbleAngry: Boolean = false
+
+    private var appCtxRef: Context? = null
+    private var wanderAnimator: ValueAnimator? = null
+    private var lastInteractionMs: Long = 0L
+    private var tapReactionIndex: Int = 0
+
+    private val tapReactions = listOf(
+        FocusPetManager.MOOD_LAUGH to "हाहा! गुदगुदी हो रही है दोस्त! थोड़ा हँस लिए, अब पढ़ाई पर ध्यान दो!",
+        FocusPetManager.MOOD_HAPPY to "वाह! तुमने मुझे छुआ, मैं बहुत खुश हूँ! ऐसे ही मुस्कुराकर पढ़ते रहो!",
+        FocusPetManager.MOOD_CLAP to "तालियाँ! शाबाश दोस्त, तुम टॉपर बनने वाले हो!",
+        FocusPetManager.MOOD_TALK to "हाँ दोस्त, मैं यहीं हूँ! कौन-सा अध्याय पढ़ रहे हो?",
+        FocusPetManager.MOOD_LAUGH to "हीही! फिर से गुदगुदी! चलो अब एक सवाल हल करके दिखाओ!",
+        FocusPetManager.MOOD_HAPPY to "मज़ा आ गया! पढ़ाई के बीच छोटी-सी हँसी अच्छी होती है, अब वापस किताब पर!"
+    )
+
+    private val wanderRunnable = object : Runnable {
+        override fun run() {
+            wanderStep()
+            mainHandler.postDelayed(this, 2800L)
+        }
+    }
+
+    private fun startWandering() {
+        mainHandler.removeCallbacks(wanderRunnable)
+        mainHandler.postDelayed(wanderRunnable, 1800L)
+    }
+
+    private fun stopWandering() {
+        mainHandler.removeCallbacks(wanderRunnable)
+        wanderAnimator?.cancel()
+        wanderAnimator = null
+    }
+
+    /** Gently walks the pet to a nearby spot, staying fully on screen. */
+    private fun wanderStep() {
+        val appCtx = appCtxRef ?: return
+        val row = rootRow ?: return
+        val lp = layoutParams ?: return
+        val windowManager = wm ?: return
+        if (!isShowing || isDragging || hiddenOwners.isNotEmpty()) return
+        if (bubbleBox?.visibility == View.VISIBLE) return
+        if (System.currentTimeMillis() - lastInteractionMs < 5000L) return
+        if (!row.isAttachedToWindow) return
+
+        val (screenW, screenH) = getScreenBounds(windowManager, appCtx)
+        val petOuterPx = computePetOuterPx(appCtx)
+        val minY = UiKit.dp(appCtx, 42)
+        val maxX = (screenW - petOuterPx).coerceAtLeast(0)
+        val maxY = (screenH - petOuterPx - UiKit.dp(appCtx, 48)).coerceAtLeast(minY)
+
+        var targetX = petAnchorX + UiKit.dp(appCtx, Random.nextInt(-120, 121))
+        var targetY = petAnchorY + UiKit.dp(appCtx, Random.nextInt(-90, 91))
+        if (abs(targetX - petAnchorX) < UiKit.dp(appCtx, 36)) {
+            targetX = petAnchorX + if (petAnchorX < screenW / 2) UiKit.dp(appCtx, 84) else -UiKit.dp(appCtx, 84)
+        }
+        targetX = targetX.coerceIn(0, maxX)
+        targetY = targetY.coerceIn(minY, maxY)
+
+        val startX = petAnchorX
+        val startY = petAnchorY
+        wanderAnimator?.cancel()
+        var cancelled = false
+        wanderAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 950L
+            addUpdateListener { anim ->
+                if (cancelled || isDragging || bubbleBox?.visibility == View.VISIBLE) return@addUpdateListener
+                val f = anim.animatedValue as Float
+                val cx = (startX + (targetX - startX) * f).toInt()
+                val cy = (startY + (targetY - startY) * f).toInt()
+                petAnchorX = cx
+                petAnchorY = cy
+                lp.x = cx
+                lp.y = cy
+                try {
+                    windowManager.updateViewLayout(row, lp)
+                } catch (_: Exception) {
+                }
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationCancel(animation: Animator) {
+                    cancelled = true
+                }
+
+                override fun onAnimationEnd(animation: Animator) {
+                    if (cancelled || isDragging || !isShowing) return
+                    petAnchorX = targetX
+                    petAnchorY = targetY
+                    isBubbleOnLeftOfPet = petAnchorX >= (screenW / 2)
+                    FocusPetManager.savePetPosition(appCtx, petAnchorX, petAnchorY)
+                }
+            })
+            start()
+        }
+    }
+
+    /** Silent playful tap reaction with animated WebP + directional speech bubble (never opens app). */
+    private fun onPetTapped(appCtx: Context) {
+        lastInteractionMs = System.currentTimeMillis()
+        wanderAnimator?.cancel()
+        val (mood, text) = tapReactions[tapReactionIndex % tapReactions.size]
+        tapReactionIndex++
+        showOrUpdateInternal(appCtx, mood, text, 3600L)
+    }
 
     @Volatile
     var isShowing: Boolean = false
@@ -91,6 +198,7 @@ object FloatingPetOverlayManager {
         val update = Runnable {
             if (hidden) {
                 hiddenOwners.add(owner)
+                wanderAnimator?.cancel()
             } else {
                 hiddenOwners.remove(owner)
             }
@@ -155,14 +263,9 @@ object FloatingPetOverlayManager {
         }
     }
 
-    private fun computeBubbleShiftPx(appCtx: Context): Int {
-        return UiKit.dp(appCtx, 224)
-    }
+    private fun computeBubbleShiftPx(appCtx: Context): Int = UiKit.dp(appCtx, 224)
 
-    private fun computePetOuterPx(appCtx: Context): Int {
-        // petSize (78dp) + padding start/end (8dp + 8dp) = 94dp
-        return UiKit.dp(appCtx, 94)
-    }
+    private fun computePetOuterPx(appCtx: Context): Int = UiKit.dp(appCtx, 94)
 
     private fun computeWindowLayoutForCurrentState(
         windowManager: WindowManager,
@@ -198,6 +301,7 @@ object FloatingPetOverlayManager {
         message: String?,
         durationMs: Long
     ) {
+        appCtxRef = appCtx
         mainHandler.post {
             if (!PermissionHelper.hasOverlayPermission(appCtx)) {
                 if (rootRow != null) dismissInternal()
@@ -289,6 +393,8 @@ object FloatingPetOverlayManager {
                     val lp = layoutParams ?: return@setOnTouchListener false
                     when (event.actionMasked) {
                         MotionEvent.ACTION_DOWN -> {
+                            lastInteractionMs = System.currentTimeMillis()
+                            wanderAnimator?.cancel()
                             initialWinX = lp.x
                             initialWinY = lp.y
                             initialTouchX = event.rawX
@@ -344,15 +450,7 @@ object FloatingPetOverlayManager {
                                 } catch (_: Exception) {
                                 }
                             } else if (event.actionMasked == MotionEvent.ACTION_UP) {
-                                BlockerAccessibilityService.dismissActiveBlockOverlays()
-                                try {
-                                    val intent = Intent(appCtx, MainActivity::class.java).apply {
-                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                                        putExtra("open_buddy_chat", true)
-                                    }
-                                    appCtx.startActivity(intent)
-                                } catch (_: Exception) {
-                                }
+                                onPetTapped(appCtx)
                             }
                             true
                         }
@@ -377,6 +475,7 @@ object FloatingPetOverlayManager {
                     avatarView = pView
                     layoutParams = params
                     isShowing = true
+                    startWandering()
                 } catch (_: Exception) {
                     pView.release()
                     rootRow = null
@@ -405,6 +504,7 @@ object FloatingPetOverlayManager {
             val row = rootRow
             val lp = layoutParams
             if (!message.isNullOrBlank() && bBox != null && row != null && lp != null) {
+                wanderAnimator?.cancel()
                 isBubbleOnLeftOfPet = petAnchorX >= (screenW / 2)
                 reorderChildrenForSide()
                 applyBubbleBackground(appCtx, isAngry)
@@ -494,6 +594,7 @@ object FloatingPetOverlayManager {
     }
 
     private fun dismissInternal() {
+        stopWandering()
         hideBubbleRunnable?.let { mainHandler.removeCallbacks(it) }
         hideBubbleRunnable = null
         activeAnim?.cancel()

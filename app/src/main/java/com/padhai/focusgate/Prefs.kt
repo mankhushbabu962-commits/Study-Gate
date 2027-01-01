@@ -324,6 +324,37 @@ object Prefs {
         return toAdd.size
     }
 
+    private const val KEY_YT_BLOCKED_EXPLICIT = "yt_explicitly_blocked"
+
+    fun isYouTubeExplicitlyBlocked(ctx: Context): Boolean =
+        sp(ctx).getBoolean(KEY_YT_BLOCKED_EXPLICIT, false)
+
+    /**
+     * Safely removes an allowed app so it becomes blocked again (e.g. Instagram/Muse
+     * selected by mistake in setup). Refuses to remove the last remaining Study App
+     * so the student cannot lock themselves out of all study progress.
+     * Removing YouTube marks it explicitly blocked so YouTubeGuard stops allowing it.
+     */
+    fun removeAllowedApp(ctx: Context, pkg: String): Boolean {
+        val currentStudy = getStudyApps(ctx)
+        val currentEssential = getEssentialApps(ctx)
+        val isInStudy = currentStudy.contains(pkg)
+        if (isInStudy && currentStudy.size <= 1) {
+            return false
+        }
+        val study = currentStudy - pkg
+        val essential = currentEssential - pkg
+        val edit = sp(ctx).edit()
+            .putStringSet(KEY_STUDY_APPS, study.toSet())
+            .putStringSet(KEY_ESSENTIAL_APPS, essential.toSet())
+        if (YouTubeGuard.isYouTubePackage(pkg)) {
+            edit.putBoolean(KEY_YT_BLOCKED_EXPLICIT, true)
+        }
+        edit.commit()
+        UsageHelper.invalidateCache()
+        return true
+    }
+
     fun isSetupCompleted(ctx: Context): Boolean =
         sp(ctx).getBoolean(KEY_SETUP_DONE, false) && isProfileCompleted(ctx) && areAppsLocked(ctx)
 }

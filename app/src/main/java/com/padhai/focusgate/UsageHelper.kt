@@ -59,9 +59,11 @@ object UsageHelper {
         val essential = Prefs.getEssentialApps(ctx)
         // ONLY Study Apps count toward study timer (Essential apps like WhatsApp NEVER count!)
         val study = Prefs.getStudyApps(ctx).toMutableSet()
-        // YouTube Smart Study Mode counts as study ONLY when not placed in essential-only exclusion
-        YouTubeGuard.YOUTUBE_PACKAGES.forEach { ytPkg ->
-            if (!essential.contains(ytPkg)) study.add(ytPkg)
+        // YouTube Smart Study Mode counts as study unless placed in essential or explicitly blocked
+        if (!Prefs.isYouTubeExplicitlyBlocked(ctx)) {
+            YouTubeGuard.YOUTUBE_PACKAGES.forEach { ytPkg ->
+                if (!essential.contains(ytPkg)) study.add(ytPkg)
+            }
         }
         study.removeAll(essential)
         return study

@@ -46,12 +46,12 @@ jobs:
             exit 1
           fi
           cd "$(dirname "$SETTINGS")"
-          VER_CODE=$((180 + ${{ github.run_number }}))
-          echo "Building FocusGate v15 with versionCode=$VER_CODE"
+          VER_CODE=$((2000 + ${{ github.run_number }}))
+          echo "Building FocusGate v17 with versionCode=$VER_CODE"
           gradle assembleDebug -PappVersionCode=$VER_CODE --no-daemon --stacktrace
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: FocusGate-v15-APK
+          name: FocusGate-v17-APK
           path: "**/app/build/outputs/apk/debug/app-debug.apk"

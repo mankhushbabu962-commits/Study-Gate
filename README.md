@@ -1,14 +1,15 @@
-# FocusGate (Clean White & Royal Blue Edition)
+# FocusGate (v16 — Clean White & Royal Blue Edition + All Bug Fixes)
 
-- **Clean White & Royal Blue Theme:** `#F8FAFC` crisp white background, pure `#FFFFFF` elevated cards, `#1D4ED8` royal blue buttons & featured cards, and `#DBEAFE` / `#EFF6FF` soft blue accents.
-- **Silent Speech Bubble Mode (Voice/TTS Removed):** `PetVoiceEngine.kt`, Android TTS, `SpeechRecognizer`, and `RECORD_AUDIO` permission have been completely removed. Characters display messages inside directional speech bubbles with subtle silent animation.
-- **Modern 3-Column Pets / GIF Card Grid:** All 17 animated buddy avatars are arranged in a clean 3-column card grid with a live animated preview on the selected card.
-- **New Royal Blue 'F' Portal Ribbon Logo:** Updated `app_logo_img.png` and all `mipmap-*` launcher icons (`ic_launcher`, `ic_launcher_round`, `ic_launcher_foreground`) with the new Royal Blue `'F'` portal ribbon logo on pure white (`#FFFFFF`).
-- **Core Features Preserved:**
-  - 2-Step Onboarding (Class + Board/Syllabus) + 5 auto-return permissions
-  - Instant `WindowManager` App Blocker + Smart YouTube Study Guard (blocks Shorts & entertainment videos)
-  - Strict New-Apps-Only Snapshot (`+ नया डाउनलोड ऐप जोड़ें`)
-  - Morning 4:00 AM – 10:00 AM 5-MCQ Goal Setting + Hidden Carryover
-  - 'कमाओ और चलाओ' Coins & XP System (+2 Coins & +15 XP per correct answer, 10 Coins -> 10 Min Free Time)
-  - Strict Uninstall & Settings Tamper Guard + Battery-Saver Foreground Service
-- **Build & Signing Safety:** Preserves `app/focusgate-signing.jks` and `.github/workflows/build.yml` intact for seamless in-place updates (`com.padhai.focusgate`).
+- **Clean White & Royal Blue Theme:** `#F8FAFC` crisp white background, `#FFFFFF` elevated cards, `#1D4ED8` royal blue buttons & featured cards, and `#DBEAFE` / `#EFF6FF` soft blue accents.
+- **Silent Speech Bubble Mode (Zero Voice/TTS):** `PetVoiceEngine.kt`, Android TTS, `SpeechRecognizer`, and `RECORD_AUDIO` permission are completely removed. Characters gently wander while idle, react playfully when tapped with directional speech bubbles + silent WebP motion, and never dismiss lock overlays on tap.
+- **Modern 3-Column Pets / GIF Card Grid:** All 17 animated buddy avatars arranged in a 3-column card grid with a live animated WebP preview on selection.
+- **New Royal Blue 'F' Portal Ribbon Logo:** `app_logo_img.png` and all `mipmap-*` launcher icons (`ic_launcher`, `ic_launcher_round`, `ic_launcher_foreground`) on pure `#FFFFFF` white.
+- **Merged v16 Fixes + Additional Audit Fixes:**
+  - Visible-only & proximity-checked uninstall and Settings tamper detection (eliminates home-screen & Settings-list white-flash popups).
+  - Hardened 900ms foreground watchdog (respects notification shade, unlock grace, Recents, and `onInterrupt`), decoupled from optional Battery/Admin/Usage exemptions, plus `com.facebook.aura` & `com.instagram.lite`.
+  - Safe `triggerTamperBlock()` (re-checks foreground package after 400ms before sending Home) and explicit `isTamper` flag.
+  - Hardened YouTube guard & JVM-tested `YouTubeClassifier`: blocks Shorts, non-study long videos, short-title session bypasses, and study-tagged comedy/meme/dance/crypto videos, while allowing genuine lecture series (`Episode` / `Movie Explanation`).
+  - Safe `"ब्लॉक करें"` dashboard action with confirmation dialog, last-Study-App protection, and real explicit YouTube blocking.
+  - Actionable dashboard permission-fix banner when Usage Access / Battery / Device Admin is revoked.
+  - Fixed `FloatingPetOverlayManager` wander animator cancel bug & overlay `pendingShow` race guards.
+- **Seamless In-Place Updates:** Same `applicationId` (`com.padhai.focusgate`), same `app/focusgate-signing.jks`, and bumped `versionCode = 2000 + github.run_number` (`FocusGate-v17-APK`).

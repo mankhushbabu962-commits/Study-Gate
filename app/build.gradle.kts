@@ -3,7 +3,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val resolvedVersionCode = (project.findProperty("appVersionCode") as? String)?.toIntOrNull() ?: 180
+val resolvedVersionCode = (project.findProperty("appVersionCode") as? String)?.toIntOrNull() ?: 2000
 
 android {
     namespace = "com.padhai.focusgate"
@@ -14,7 +14,7 @@ android {
         minSdk = 24
         targetSdk = 34
         versionCode = resolvedVersionCode
-        versionName = "15.0.$resolvedVersionCode"
+        versionName = "17.0.$resolvedVersionCode"
     }
 
     signingConfigs {
@@ -49,4 +49,5 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
+    testImplementation("junit:junit:4.13.2")
 }

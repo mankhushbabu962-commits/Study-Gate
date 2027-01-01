@@ -24,7 +24,8 @@ class GuardForegroundService : Service() {
 
         fun start(ctx: Context) {
             if (!Prefs.isSetupCompleted(ctx)) return
-            if (!PermissionHelper.areAllMandatoryPermissionsGranted(ctx)) return
+            // Start even if battery/admin/usage permission is missing so the guard
+            // notification remains visible and helps the student fix it.
             try {
                 val intent = Intent(ctx, GuardForegroundService::class.java)
                 ContextCompat.startForegroundService(ctx, intent)
